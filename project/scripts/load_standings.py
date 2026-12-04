@@ -50,20 +50,33 @@ def load_standings(
             "ARGSTATS_DB_URL is not set (see .env.example)."
         )
 
-    # Mismo nombre que le da fotmob_sync.py ("2013/2014 - Inicial" -> "2013-2014_Inicial")
-    path = leagues_dir / f"league_{league_id}_{season.replace(' - ', '_').replace('/', '-')}.json"
+    # Con season "auto", las temporadas que resolvió fotmob_sync.py fixtures (la actual y,
+    # si recién empieza, la anterior)
+    if season.lower() == "auto":
+        puntero = leagues_dir / f"league_{league_id}_auto.json"
+        if not puntero.exists():
+            raise RuntimeError(f"{puntero} not found (run fixtures with season auto first).")
+        temporadas = json.loads(puntero.read_text(encoding="utf-8"))["seasons"]
+    else:
+        temporadas = [season]
 
-    if not path.exists():
-        raise RuntimeError(
-            f"League file not found: {path} (run fixtures first)."
+    filas = []
+
+    for temporada in temporadas:
+        # Mismo nombre que le da fotmob_sync.py ("2013/2014 - Inicial" -> "2013-2014_Inicial")
+        path = leagues_dir / f"league_{league_id}_{temporada.replace(' - ', '_').replace('/', '-')}.json"
+
+        if not path.exists():
+            raise RuntimeError(
+                f"League file not found: {path} (run fixtures first)."
+            )
+
+        league = json.loads(path.read_text(encoding="utf-8"))
+
+        filas += fotmob_etl.filas_posiciones(
+            league,
+            table_filter(include_prefix, exclude_prefix),
         )
-
-    league = json.loads(path.read_text(encoding="utf-8"))
-
-    filas = fotmob_etl.filas_posiciones(
-        league,
-        table_filter(include_prefix, exclude_prefix),
-    )
 
     if not filas:
         log("No standings tables for this league.")
@@ -80,11 +93,15 @@ def load_standings(
         engine.dispose()
 
     log(f"Loaded {result['filas']} standings rows.")
+    if result.get("omitidas"):
+        log(f"Skipped (edition without matches yet): {', '.join(result['omitidas'])}")
 
     return {
         "leagueId": int(league_id),
+        "seasons": temporadas,
         "rows": result["filas"],
         "editions": result["ediciones"],
+        "skipped": result.get("omitidas", []),
     }
 
 
@@ -94,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument("--league-id", required=True)
-    parser.add_argument("--season", required=True)
+    parser.add_argument("--season", required=True, help='FotMob season, or "auto" (the one fixtures resolved).')
 
     parser.add_argument(
         "--leagues-dir",

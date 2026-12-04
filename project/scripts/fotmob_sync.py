@@ -25,6 +25,10 @@ FOTMOB_LEAGUE_URL = (
     "?season={season}"
 )
 
+# Con season "auto" se pide la página sin temporada: FotMob muestra la actual
+FOTMOB_LEAGUE_URL_ACTUAL = "https://www.fotmob.com/leagues/{league_id}/overview/x"
+TEMPORADA_AUTO = "auto"
+
 FOTMOB_MATCH_URL = "https://www.fotmob.com/match/{match_id}"
 
 # Perfiles: jugador y equipo
@@ -174,6 +178,24 @@ def parse_leagues(value: str) -> list[tuple[str, str]]:
     return leagues
 
 
+def league_file(leagues_dir: Path, league_id: str, season: str) -> Path:
+    """Archivo de la respuesta de una liga. Sin "/": "2013/2014 - Inicial" -> "2013-2014_Inicial"."""
+    return leagues_dir / f"league_{league_id}_{season.replace(' - ', '_').replace('/', '-')}.json"
+
+
+def temporadas_auto(leagues_dir: Path, league_id: str) -> list[str]:
+    """Temporadas que resolvió la última corrida con season "auto" (las escribe fetch_fixtures)."""
+    path = leagues_dir / f"league_{league_id}_{TEMPORADA_AUTO}.json"
+    if not path.exists():
+        raise RuntimeError(f"{path} no existe: correr antes fixtures con season auto.")
+    return json.loads(path.read_text(encoding="utf-8"))["seasons"]
+
+
+def hay_terminados(data: dict[str, Any]) -> bool:
+    partidos = (data.get("fixtures") or {}).get("allMatches") or []
+    return any(isinstance(m, dict) and (m.get("status") or {}).get("finished") for m in partidos)
+
+
 def tables_by_team(data: dict[str, Any]) -> dict[str, list[str]]:
     """Nombre de las tablas en las que aparece cada equipo (para separar categorías)."""
     raw = (data.get("table") or [{}])[0] if isinstance(data.get("table"), list) else {}
@@ -214,22 +236,50 @@ async def fetch_fixtures(
             headless,
         )
 
+        async def pedir(league_id: str, season: str | None) -> dict[str, Any]:
+            # Las temporadas viejas llevan barra y etapa ("2013/2014 - Inicial")
+            url = (FOTMOB_LEAGUE_URL_ACTUAL.format(league_id=league_id) if season is None
+                   else FOTMOB_LEAGUE_URL.format(league_id=league_id, season=quote(season)))
+            page = await browser.get(url)
+            return await read_json_page(page, extraer_liga)
+
+        pedidos = []
+
         for index, (league_id, season) in enumerate(leagues):
+            if index and delay > 0:
+                await asyncio.sleep(random.uniform(delay, delay * 2))
+
             log(
                 f"Fetching FotMob league={league_id}, "
                 f"season={season}"
             )
 
-            # Las temporadas viejas llevan barra y etapa ("2013/2014 - Inicial")
-            url = FOTMOB_LEAGUE_URL.format(
-                league_id=league_id,
-                season=quote(season),
-            )
+            if season.lower() != TEMPORADA_AUTO:
+                pedidos.append((league_id, season, await pedir(league_id, season)))
+                continue
 
-            page = await browser.get(url)
+            # Temporada actual según FotMob ("2027 - Apertura", "2027"...). Si todavía no
+            # tiene partidos terminados (recién publicada), también la anterior: así no se
+            # pierden las últimas fechas cuando FotMob cambia de temporada antes de tiempo.
+            data = await read_json_page(await browser.get(FOTMOB_LEAGUE_URL_ACTUAL.format(league_id=league_id)), extraer_liga)
+            actual = (data.get("details") or {}).get("selectedSeason")
+            if not actual:
+                raise RuntimeError(f"FotMob no indica la temporada actual de la liga {league_id}.")
+            resueltas = [(actual, data)]
 
-            data = await read_json_page(page, extraer_liga)
+            disponibles = [x for x in (data.get("allAvailableSeasons") or []) if isinstance(x, str)]
+            if not hay_terminados(data) and actual in disponibles and disponibles.index(actual) + 1 < len(disponibles):
+                anterior = disponibles[disponibles.index(actual) + 1]
+                log(f"La temporada {actual} no tiene partidos terminados: también {anterior}.")
+                await asyncio.sleep(random.uniform(delay, delay * 2) if delay > 0 else 0)
+                resueltas.append((anterior, await pedir(league_id, anterior)))
 
+            log(f"Temporada actual de la liga {league_id}: {actual}.")
+            save_json(leagues_dir / f"league_{league_id}_{TEMPORADA_AUTO}.json",
+                      {"seasons": [t for t, _ in resueltas]})
+            pedidos += [(league_id, t, d) for t, d in resueltas]
+
+        for league_id, season, data in pedidos:
             matches = (
                 data.get("fixtures", {}).get("allMatches", [])
                 or data.get("leagueOverviewMatches", [])
@@ -245,10 +295,7 @@ async def fetch_fixtures(
 
             # Se guarda la respuesta para cargar las posiciones sin volver a pedirla
             # El nombre del archivo no puede llevar "/": "2013/2014 - Inicial" -> "2013-2014_Inicial"
-            save_json(
-                leagues_dir / f"league_{league_id}_{season.replace(' - ', '_').replace('/', '-')}.json",
-                data,
-            )
+            save_json(league_file(leagues_dir, league_id, season), data)
 
             teams = tables_by_team(data)
 
@@ -281,11 +328,6 @@ async def fetch_fixtures(
             })
 
             all_matches += normalized
-
-            if delay > 0 and index < len(leagues) - 1:
-                await asyncio.sleep(
-                    random.uniform(delay, delay * 2)
-                )
 
         return {
             "source": "fotmob",
@@ -494,7 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
     fixtures_parser.add_argument(
         "--leagues",
         required=True,
-        help="Comma-separated id:season pairs, e.g. 112:2026,8965:2026.",
+        help="Comma-separated id:season pairs, e.g. 112:2026,8965:auto (auto: the current season on FotMob).",
     )
 
     fixtures_parser.add_argument(

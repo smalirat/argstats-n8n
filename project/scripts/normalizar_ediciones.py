@@ -55,7 +55,9 @@ def copa_de_la_liga(season, nombre_crudo, partido=None):
     Copa Diego Maradona y Copa de la Liga son la misma competición)."""
     crudo = nombre_crudo or ""
     base = "Copa de la Liga Profesional"
-    if crudo in {f"{base} {s}" for s in ("Fase Complementacion", "Fase Campeonato", "Final", "Desempate Descenso", "Playoff")}:
+    if crudo == f"{base} Playoff":
+        return base, season  # el playoff va en la misma edición que la fase de grupos
+    if crudo in {f"{base} {s}" for s in ("Fase Complementacion", "Fase Campeonato", "Final", "Desempate Descenso")}:
         return crudo, season  # ya normalizado
     if "Diego Armando Maradona" in crudo:  # 2020/2021: zonas, después fase Campeonato y fase Complementación
         if "Sudamericana" in crudo:
@@ -67,9 +69,7 @@ def copa_de_la_liga(season, nombre_crudo, partido=None):
         return base, season
     if "Relegation" in crudo:
         return f"{base} Desempate Descenso", season
-    if "Playoff" in crudo:
-        return f"{base} Playoff", season
-    return base, season
+    return base, season  # el playoff ("... Playoff") va en la misma edición
 
 
 def primera_nacional(season, nombre_crudo, partido=None):

@@ -35,6 +35,7 @@ All five workflows share the same flow. The only difference is the *Category Con
 - **Two divisions in one league.** The source groups Primera B Metro and Federal A together. They are split based on which tables each match's teams appear in (462 and 511 matches in 2026, no mixed cases).
 - **Backlog doesn't block new matches.** Each run downloads at most 150 matches: first the ones with no result in the database, then the rest, most recent first. In the lower divisions the source doesn't publish player details, so those matches always look "incomplete"; without this order they took up the whole cap and new results fell behind.
 - **Rescheduled matches.** The source confirms the date and time of unplayed matches a few days before. Each run updates the date of the pending matches already in the database.
+- **One rule for states and seasons.** The state comes from a single function (`resultado_partido`): finished means FT, AET or Pen; unfinished is `N/A` with no score (NULL, not 0-0). The season is stored without the stage (`"2026 - Clausura"` → `2026`). In cups the source publishes a tie before it is decided, with a placeholder team (`"Banfield/Boca Juniors"`): loading the match details replaces it with the real one. Standings are only attached to editions that have matches, so no empty tournaments show up.
 
 ## Structure
 
@@ -96,3 +97,14 @@ cd project
 .\.venv\Scripts\python.exe scripts\fotmob_sync.py profiles --kind team --ids 10077,10079
 .\.venv\Scripts\python.exe scripts\load_profiles.py --kind team          # every saved team page
 ```
+
+### New season
+
+The workflows use `season = 'auto'`: every run takes FotMob's current season (`"2027 - Apertura"`, then `"2027 - Clausura"`), and if the new one has no finished matches yet it also fetches the previous one, so the last rounds are not lost. Nothing needs to change when the year changes. When each tournament starts, check:
+
+1. **Edition names.** Run a workflow and look at the editions in *Sync Summary*. If FotMob changes its format (a new league or round name), add it to `normalizar_ronda`, `normalizar_torneo` or `ALIAS_LIGA` in `fotmob_etl.py`.
+2. **Skipped tables.** `standings.skipped` in *Sync Summary* lists the tables whose edition has no matches yet. That is normal in the first round: they load on the next run. If it keeps showing up, the table name does not match the matches' edition (see `edicion_de_tabla`).
+3. **New or split categories.** If FotMob publishes a category under another league ID, copy a workflow and change `leagueId`. If it splits or merges categories (like B Metro and Federal A in league 9213), review `tableFilter`.
+4. **Checks.** `deploy/verificar-base.sql` (arg-stats repo) runs before every publish and stops on seasons with a stage, editions without matches, scores on unplayed matches or teams that are not the match's.
+
+To fix old data with the current rules, without asking FotMob for anything: `python scripts/normalizar_partidos.py` (shows what would change) and `--aplicar`.

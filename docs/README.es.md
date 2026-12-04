@@ -35,6 +35,7 @@ Los cinco workflows tienen el mismo flujo. Lo único que cambia es el nodo *Cate
 - **Dos categorías en una liga.** La fuente trae B Metro y Federal A juntos. Se separan según las tablas en las que figuran los equipos de cada partido (462 y 511 partidos en 2026, sin casos mixtos).
 - **Backlog sin trabar lo nuevo.** Cada corrida baja como máximo 150 partidos: primero los que no tienen resultado en la base y después el resto, de los más recientes a los más viejos. En el ascenso la fuente no publica el detalle de jugadores, así que esos partidos siempre figuran "incompletos": sin este orden ocupaban todo el tope y los resultados nuevos quedaban atrás.
 - **Partidos reprogramados.** La fuente confirma día y horario de los partidos pendientes pocos días antes. Cada corrida actualiza la fecha de los que ya están en la base.
+- **Un solo criterio para estados y temporadas.** El estado sale de una sola función (`resultado_partido`): terminado es FT, AET o Pen; sin terminar es `N/A` y sin resultado (NULL, no 0-0). La temporada se guarda sin la etapa (`"2026 - Clausura"` → `2026`). En las copas la fuente publica el cruce antes de definirse, con un equipo provisorio (`"Banfield/Boca Juniors"`): al cargar el detalle se reemplaza por el real. Las tablas de posiciones solo se cuelgan de ediciones con partidos, así no aparecen torneos vacíos.
 
 ## Estructura
 
@@ -96,3 +97,14 @@ cd project
 .\.venv\Scripts\python.exe scripts\fotmob_sync.py profiles --kind team --ids 10077,10079
 .\.venv\Scripts\python.exe scripts\load_profiles.py --kind team          # todas las páginas de equipo guardadas
 ```
+
+### Temporada nueva
+
+Los workflows usan `season = 'auto'`: cada corrida toma la temporada actual de FotMob (`"2027 - Apertura"`, después `"2027 - Clausura"`), y si la nueva todavía no tiene partidos terminados también baja la anterior, para no perder las últimas fechas. No hay que tocar nada al cambiar de año. Al arrancar cada torneo conviene revisar:
+
+1. **El nombre de las ediciones.** Correr un workflow y mirar en *Sync Summary* las ediciones cargadas. Si FotMob cambia el formato (otro nombre de liga o de ronda), hay que agregarlo en `normalizar_ronda`, `normalizar_torneo` o `ALIAS_LIGA` de `fotmob_etl.py`.
+2. **Las tablas omitidas.** `standings.skipped` en *Sync Summary* lista las tablas cuya edición todavía no tiene partidos. Es normal en la primera fecha: se cargan en la corrida siguiente. Si sigue apareciendo, el nombre de la tabla no coincide con el de los partidos (ver `edicion_de_tabla`).
+3. **Categorías nuevas o que se separan.** Si FotMob publica una categoría con otro ID de liga, hay que copiar un workflow y cambiar `leagueId`. Si separa o junta categorías (como B Metro y Federal A en la 9213), hay que revisar `tableFilter`.
+4. **Los controles.** `deploy/verificar-base.sql` (repo arg-stats) corre antes de cada publicación y frena si encuentra temporadas con etapa, ediciones sin partidos, resultados en partidos sin jugar o equipos que no son los del partido.
+
+Para corregir datos viejos con el criterio actual, sin pedirle nada a FotMob: `python scripts/normalizar_partidos.py` (muestra qué cambiaría) y `--aplicar`.

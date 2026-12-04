@@ -170,6 +170,44 @@ def nombre_liga(gen: dict[str, Any]) -> str:
     return ALIAS_LIGA.get(nombre, nombre)
 
 
+# Estados de un partido jugado (con resultado definitivo)
+TERMINADOS = ("FT", "AET", "Pen")
+
+
+def estado_partido(status: dict[str, Any]) -> str:
+    """
+    Estado normalizado a partir de header.status de FotMob. FotMob no siempre manda
+    reason.short (pasa en partidos viejos y en algunos del ascenso): antes esos quedaban
+    "N/A" aunque estuvieran terminados y nunca se volvían a revisar.
+      terminado      -> FT, AET o Pen (o el código que mande FotMob: AW, Ab...)
+      cancelado      -> el código de FotMob (PP, Ab, Canc) o "Canc"
+      sin terminar   -> "N/A" (sin goles; también los empezados que nunca terminaron)
+    """
+    reason = status.get("reason") or {}
+    corto = reason.get("short")
+
+    if status.get("cancelled"):
+        return corto or "Canc"
+
+    if status.get("finished"):
+        if corto:
+            return corto
+        return "Pen" if reason.get("penalties") else "FT"
+
+    # Sin terminar: por jugar, en vivo o un partido viejo que FotMob dejó a medias.
+    # Ninguno tiene resultado definitivo (ver resultado_partido).
+    return corto or "N/A"
+
+
+def resultado_partido(status: dict[str, Any], teams: list[dict[str, Any]]) -> tuple[str, Any, Any]:
+    """(estado, goles_local, goles_visitante): sin resultado definitivo, goles NULL (no 0-0)."""
+    estado = estado_partido(status)
+    con_resultado = bool(status.get("finished")) or (bool(status.get("cancelled")) and bool(status.get("started")))
+    if not con_resultado:
+        return estado, None, None
+    return estado, teams[0].get("score"), teams[1].get("score")
+
+
 def temporada_de(season: str | None) -> str | None:
     """Temporada de FotMob sin la etapa: "2013/2014 - Inicial" -> "2013/2014"."""
     return str(season).split(" - ")[0].strip() if season else None
@@ -201,7 +239,13 @@ def ronda_playoff(texto: str) -> str | None:
     if match:
         return f"1/{match.group(1)}"
 
-    return {"quarter-finals": "1/4", "semi-finals": "1/2", "final": "final"}.get(texto)
+    return {"quarter-finals": "1/4", "semi-finals": "1/2", "final": "final", "finals": "final"}.get(texto)
+
+
+# Rondas que FotMob nombra sin decir el tamaño ("1st Round"): por torneo, su equivalente
+RONDAS_POR_TORNEO = {
+    ("Copa Argentina", "1st Round"): "1/32",  # 64 equipos en la primera ronda
+}
 
 
 def normalizar_ronda(ronda) -> tuple[str | None, str, bool]:
@@ -240,16 +284,23 @@ def normalizar_torneo(nombre: str, etapa: str | None, es_playoff: bool = False) 
     Si la etapa viene en la ronda y no en el nombre, se la agrega, igual que
     como FotMob nombraba antes los torneos:
     "Liga Profesional Argentina" + "Clausura"          -> "Liga Profesional Clausura"
-    "Liga Profesional Argentina" + "Clausura" (playoff) -> "Liga Profesional Clausura Playoff"
-    Los playoffs van a su propia edición para no mezclarse con la fase regular.
+    "Liga Profesional Argentina" + "Clausura" (playoff) -> "Liga Profesional Clausura"
+    En Primera (Apertura, Clausura y Copa de la Liga) el playoff es parte del mismo
+    torneo: va a la misma edición y se distingue por la ronda (1/8, 1/4, 1/2, final).
+    En el resto ("Primera Nacional" + playoff) el reducido sigue siendo su propia edición.
     """
     if etapa and etapa.lower() not in nombre.lower():
         nombre = f"{nombre.removesuffix(' Argentina')} {etapa}"
 
-    if es_playoff and "playoff" not in nombre.lower():
+    if es_playoff and "playoff" not in nombre.lower() and not es_primera(nombre):
         nombre = f"{nombre} Playoff"
 
     return nombre
+
+
+def es_primera(nombre: str) -> bool:
+    """Torneos de Primera cuyo playoff va en la misma edición."""
+    return nombre.startswith(("Liga Profesional", "Copa de la Liga Profesional"))
 
 
 def minutos_cambio(jugador: dict[str, Any]) -> tuple[int | None, int | None]:
@@ -371,10 +422,12 @@ def extraer_filas(data: dict[str, Any], temporada: str | None = None) -> dict[st
     fecha = gen.get("matchTimeUTCDate")
     etapa, ronda, es_playoff = normalizar_ronda(gen.get("matchRound", "N/A"))
     torneo = normalizar_torneo(nombre_liga(gen), etapa, es_playoff)
+    ronda = RONDAS_POR_TORNEO.get((torneo, ronda), ronda)
     edicion = (torneo, temporada_de(temporada) or (fecha[:4] if fecha else "Desc"))
 
     local, visitante = head["teams"][0], head["teams"][1]
     loc_id, vis_id = local["id"], visitante["id"]
+    estado, goles_local, goles_visitante = resultado_partido(status, head["teams"])
 
     penales_loc, penales_vis = None, None
     if "penalties" in reason:
@@ -400,11 +453,12 @@ def extraer_filas(data: dict[str, Any], temporada: str | None = None) -> dict[st
             "equipo_visitante_id": vis_id,
             "fecha_utc": fecha,
             "ronda": ronda,
-            "goles_local": local.get("score", 0),
-            "goles_visitante": visitante.get("score", 0),
+            # Sin resultado definitivo: NULL, no 0-0
+            "goles_local": goles_local,
+            "goles_visitante": goles_visitante,
             "penales_local": penales_loc,
             "penales_visitante": penales_vis,
-            "estado": reason.get("short", "N/A"),
+            "estado": estado,
             "metadata": json.dumps(content.get("stats", {})),
             "jugador_del_partido_id": figura.get("id") or None,
             "llave_numero": info["llave_numero"],
@@ -771,6 +825,10 @@ def cargar_partidos(conn, payloads: list[dict[str, Any]], temporada: str | None 
         ) VALUES %s
         ON CONFLICT (partido_id) DO UPDATE SET
             edicion_id = EXCLUDED.edicion_id,
+            -- En las copas FotMob publica el cruce antes de que se defina, con un equipo
+            -- provisorio ("Banfield/Boca Juniors"): el detalle trae el equipo real
+            equipo_local_id = EXCLUDED.equipo_local_id,
+            equipo_visitante_id = EXCLUDED.equipo_visitante_id,
             estado = EXCLUDED.estado,
             goles_local = EXCLUDED.goles_local,
             goles_visitante = EXCLUDED.goles_visitante,
@@ -804,6 +862,14 @@ def cargar_partidos(conn, payloads: list[dict[str, Any]], temporada: str | None 
             valor_mercado_titulares = COALESCE(EXCLUDED.valor_mercado_titulares, partido_equipos.valor_mercado_titulares),
             color = COALESCE(EXCLUDED.color, partido_equipos.color)
     """, sin_duplicados([e for f in todas for e in f["partido_equipos"]], clave=primeras_dos))
+
+    # Si el partido tenía un equipo provisorio, su registro queda colgado: se borra
+    insertar("""
+        DELETE FROM partido_equipos pe
+        USING (VALUES %s) AS n(partido_id, equipo_local_id, equipo_visitante_id)
+        WHERE pe.partido_id = n.partido_id
+          AND pe.equipo_id NOT IN (n.equipo_local_id, n.equipo_visitante_id)
+    """, [(p[0], p[2], p[3]) for p in partidos])
 
     # Mismo orden que la tupla de extraer_filas
     columnas_stats = [
@@ -983,14 +1049,26 @@ def cargar_posiciones(conn, filas: list[dict[str, Any]]) -> dict[str, Any]:
 
     cur = conn.connection.cursor()
 
+    # Las tablas solo se cuelgan de ediciones que ya tienen partidos. Antes creaban la
+    # edición si no existía y, cuando el nombre de la tabla no coincidía con el de los
+    # partidos ("2026 - Clausura", "Federal A - Promotion - Zona A", la tabla general de
+    # una liga con zonas), quedaban ediciones sin partidos que el sitio mostraba vacías.
+    # Al arrancar una temporada la edición nace con el primer partido cargado y la tabla
+    # se engancha en la corrida siguiente.
     ediciones = execute_values(cur, """
-        INSERT INTO ediciones (nombre_torneo, temporada) VALUES %s
-        ON CONFLICT (nombre_torneo, temporada) DO UPDATE
-            SET nombre_torneo = EXCLUDED.nombre_torneo
-        RETURNING nombre_torneo, temporada, edicion_id
+        SELECT e.nombre_torneo, e.temporada, e.edicion_id
+        FROM ediciones e
+        JOIN (VALUES %s) AS b(nombre_torneo, temporada)
+          ON b.nombre_torneo = e.nombre_torneo AND b.temporada = e.temporada
+        WHERE EXISTS (SELECT 1 FROM partidos p WHERE p.edicion_id = e.edicion_id)
     """, sin_duplicados([f["edicion"] for f in filas], clave=primeras_dos), fetch=True)
 
     edicion_ids = {(torneo, temporada): ed_id for torneo, temporada, ed_id in ediciones}
+    omitidas = sorted({f"{n} {t}" for n, t in (f["edicion"] for f in filas) if (n, t) not in edicion_ids})
+    filas = [f for f in filas if f["edicion"] in edicion_ids]
+
+    if not filas:
+        return {"filas": 0, "ediciones": [], "omitidas": omitidas}
 
     execute_values(cur, """
         INSERT INTO equipos (equipo_id, nombre_fuente, nombre_corto) VALUES %s
@@ -1021,4 +1099,6 @@ def cargar_posiciones(conn, filas: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "filas": len(filas),
         "ediciones": sorted({f"{n} {t}" for n, t in edicion_ids}),
+        # Tablas sin partidos cargados en su edición (se reintentan en la próxima corrida)
+        "omitidas": omitidas,
     }
