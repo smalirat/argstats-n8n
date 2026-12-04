@@ -52,6 +52,7 @@ def read_payloads(
 def load_matches(
     match_ids: list[str],
     matches_dir: Path,
+    season: str | None = None,
 ) -> dict[str, Any]:
 
     db_url = os.getenv("ARGSTATS_DB_URL")
@@ -82,6 +83,7 @@ def load_matches(
                 result = fotmob_etl.cargar_partidos(
                     conn,
                     list(payloads.values()),
+                    season,
                 )
 
             synced = result["cargados"]
@@ -100,6 +102,7 @@ def load_matches(
                         result = fotmob_etl.cargar_partidos(
                             conn,
                             [payload],
+                            season,
                         )
 
                     synced += result["cargados"]
@@ -156,6 +159,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_MATCHES_DIR),
     )
 
+    parser.add_argument(
+        "--season",
+        default=None,
+        help="FotMob season of the fixture (e.g. 2016/2017). Without it, the year of the match date.",
+    )
+
     return parser
 
 
@@ -172,6 +181,7 @@ def main() -> None:
         result = load_matches(
             match_ids,
             Path(args.matches_dir),
+            args.season,
         )
 
     except Exception as exc:

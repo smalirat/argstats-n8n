@@ -50,7 +50,8 @@ def load_standings(
             "ARGSTATS_DB_URL is not set (see .env.example)."
         )
 
-    path = leagues_dir / f"league_{league_id}_{season}.json"
+    # Mismo nombre que le da fotmob_sync.py ("2013/2014 - Inicial" -> "2013-2014_Inicial")
+    path = leagues_dir / f"league_{league_id}_{season.replace(' - ', '_').replace('/', '-')}.json"
 
     if not path.exists():
         raise RuntimeError(

@@ -167,7 +167,12 @@ def nombre_liga(gen: dict[str, Any]) -> str:
     nombre = gen.get("leagueName") or "Desconocido"
     if nombre in NOMBRES_GENERICOS:
         return NOMBRE_LIGA_MADRE.get(gen.get("parentLeagueId"), nombre)
-    return nombre
+    return ALIAS_LIGA.get(nombre, nombre)
+
+
+def temporada_de(season: str | None) -> str | None:
+    """Temporada de FotMob sin la etapa: "2013/2014 - Inicial" -> "2013/2014"."""
+    return str(season).split(" - ")[0].strip() if season else None
 
 
 # Eventos que se guardan cuando FotMob no les manda ID (los demás, como cambios
@@ -260,6 +265,66 @@ def minutos_cambio(jugador: dict[str, Any]) -> tuple[int | None, int | None]:
     return entrada, salida
 
 
+def entero(valor) -> int | None:
+    try:
+        return int(valor)
+    except (TypeError, ValueError):
+        return None
+
+
+def perfil_jugador(p: dict[str, Any]) -> tuple:
+    """Datos del jugador que vienen en la alineación, en el orden del INSERT de perfiles."""
+    return (
+        p["id"],
+        extraer_nombre(p.get("name")),
+        p.get("firstName") or None,
+        p.get("lastName") or None,
+        p.get("countryName") or None,
+        p.get("countryCode") or None,
+        p.get("usualPlayingPositionId"),  # 0 arquero, 1 defensor, 2 mediocampista, 3 delantero
+        str(p["optaId"]) if p.get("optaId") else None,
+        p.get("nationalTeamId") or None,
+    )
+
+
+def ciudad_y_provincia(texto) -> tuple[str | None, str | None]:
+    """
+    "Capital Federal, Ciudad de Buenos Aires" -> ("Capital Federal", "Ciudad de Buenos Aires").
+    FotMob a veces corta el texto a 32 o 40 caracteres, pero la ciudad (antes
+    de la coma) llega siempre entera: es la que identifica al estadio.
+    """
+    ciudad, _, provincia = str(texto or "").partition(",")
+    return ciudad.strip() or None, provincia.strip() or None
+
+
+def datos_info_box(info: dict[str, Any]) -> dict[str, Any]:
+    """Árbitro, estadio, público e ida/vuelta del infoBox de matchFacts."""
+    arbitro = info.get("Referee") or {}
+    estadio = info.get("Stadium") or {}
+    llave = info.get("legInfo") or {}
+    # linkToOtherLeg: "/matches/a-vs-b/3wkloc4n#5062596"
+    otro = str(llave.get("linkToOtherLeg") or "").rpartition("#")[2]
+    ciudad, provincia = ciudad_y_provincia(estadio.get("city"))
+
+    return {
+        "arbitro": (arbitro["text"], arbitro.get("country") or None, arbitro.get("countryCode") or None)
+        if arbitro.get("text") else None,
+        "estadio": (
+            estadio["name"],
+            ciudad,
+            provincia,
+            estadio.get("country") or None,
+            entero(estadio.get("capacity")),
+            estadio.get("lat"),
+            estadio.get("long"),
+            estadio.get("surface") or None,
+        ) if estadio.get("name") else None,
+        "asistencia": entero(info.get("Attendance")),
+        "llave_numero": entero(llave.get("bestOfNum")),
+        "llave_partido_id": entero(otro),
+    }
+
+
 def extraer_lineup(lineups: dict[str, Any]) -> list[tuple[Any, dict, bool]]:
     """
     Devuelve (equipo_id, jugador, es_titular). FotMob tiene dos formatos:
@@ -286,8 +351,12 @@ def extraer_lineup(lineups: dict[str, Any]) -> list[tuple[Any, dict, bool]]:
     return jugadores
 
 
-def extraer_filas(data: dict[str, Any]) -> dict[str, Any] | None:
-    """Filas de un partido por tabla, o None si el payload no trae datos de partido."""
+def extraer_filas(data: dict[str, Any], temporada: str | None = None) -> dict[str, Any] | None:
+    """
+    Filas de un partido por tabla, o None si el payload no trae datos de partido.
+    El matchDetails no dice la temporada: sin `temporada` (la del fixture) se usa
+    el año de la fecha, que no sirve para las que cruzan dos años ("2016/2017").
+    """
     gen = data.get("general") or {}
     head = data.get("header") or {}
     status = head.get("status") or {}
@@ -302,7 +371,7 @@ def extraer_filas(data: dict[str, Any]) -> dict[str, Any] | None:
     fecha = gen.get("matchTimeUTCDate")
     etapa, ronda, es_playoff = normalizar_ronda(gen.get("matchRound", "N/A"))
     torneo = normalizar_torneo(nombre_liga(gen), etapa, es_playoff)
-    edicion = (torneo, fecha[:4] if fecha else "Desc")
+    edicion = (torneo, temporada_de(temporada) or (fecha[:4] if fecha else "Desc"))
 
     local, visitante = head["teams"][0], head["teams"][1]
     loc_id, vis_id = local["id"], visitante["id"]
@@ -312,6 +381,10 @@ def extraer_filas(data: dict[str, Any]) -> dict[str, Any] | None:
         pens = reason["penalties"]
         penales_loc = pens[0] if len(pens) > 0 else None
         penales_vis = pens[1] if len(pens) > 1 else None
+
+    info = datos_info_box(match_facts.get("infoBox") or {})
+    figura = match_facts.get("playerOfTheMatch") or {}
+    clima = content.get("weather")
 
     filas = {
         "edicion": edicion,
@@ -333,13 +406,74 @@ def extraer_filas(data: dict[str, Any]) -> dict[str, Any] | None:
             "penales_visitante": penales_vis,
             "estado": reason.get("short", "N/A"),
             "metadata": json.dumps(content.get("stats", {})),
+            "jugador_del_partido_id": figura.get("id") or None,
+            "llave_numero": info["llave_numero"],
+            "llave_partido_id": info["llave_partido_id"],
+            "asistencia": info["asistencia"],
+            "clima": json.dumps(clima) if clima else None,
         },
+        # arbitro_id y estadio_id también se completan en cargar_partidos
+        "arbitro": info["arbitro"],
+        "estadio": info["estadio"],
+        "perfiles": [],
+        "tecnicos": [],
+        "partido_equipos": [],
+        "bajas": [],
         "stats": [],
         "alineaciones": [],
         "eventos": [],
         "tiros": [],
         "momentum": [],
     }
+
+    if figura.get("id"):
+        filas["jugadores"].append((figura["id"], extraer_nombre(figura.get("name"))))
+
+    # Un registro por equipo, con o sin alineación (el color siempre viene)
+    lineup = content.get("lineup") or {}
+    colores = (gen.get("teamColors") or {}).get("lightMode") or {}
+
+    for lado, t_id, es_local in (("homeTeam", loc_id, True), ("awayTeam", vis_id, False)):
+        team = lineup.get(lado) or {}
+        tecnico = team.get("coach") if isinstance(team.get("coach"), dict) else {}
+
+        if tecnico.get("id"):
+            filas["tecnicos"].append((
+                tecnico["id"],
+                extraer_nombre(tecnico.get("name")),
+                tecnico.get("firstName") or None,
+                tecnico.get("lastName") or None,
+                tecnico.get("countryName") or None,
+                tecnico.get("countryCode") or None,
+            ))
+
+        filas["partido_equipos"].append((
+            partido_id,
+            t_id,
+            es_local,
+            tecnico.get("id") or None,
+            team.get("formation") or None,
+            team.get("rating"),
+            team.get("averageStarterAge"),
+            team.get("totalStarterMarketValue"),
+            colores.get("home" if es_local else "away"),
+        ))
+
+        for baja in team.get("unavailable") or []:
+            if not baja.get("id"):
+                continue
+
+            motivo = baja.get("unavailability") or {}
+            filas["jugadores"].append((baja["id"], extraer_nombre(baja.get("name"))))
+            filas["perfiles"].append(perfil_jugador(baja))
+            filas["bajas"].append((
+                partido_id,
+                t_id,
+                baja["id"],
+                motivo.get("type"),
+                entero(motivo.get("injuryId")),
+                motivo.get("expectedReturn"),
+            ))
 
     eventos_obj = match_facts.get("events")
     eventos = eventos_obj.get("events", []) if isinstance(eventos_obj, dict) else []
@@ -378,7 +512,11 @@ def extraer_filas(data: dict[str, Any]) -> dict[str, Any] | None:
             stats_fotmob(p_data, stats),
         ))
 
-    for t_id, p, es_titular in extraer_lineup(content.get("lineup") or {}):
+    alineacion = extraer_lineup(lineup)
+    # FotMob marca solo al capitán: en los equipos sin capitán marcado queda NULL, no False
+    con_capitan = {t_id for t_id, p, _ in alineacion if p.get("isCaptain")}
+
+    for t_id, p, es_titular in alineacion:
         j_id = p.get("id")
         if not j_id:
             continue
@@ -386,6 +524,7 @@ def extraer_filas(data: dict[str, Any]) -> dict[str, Any] | None:
         posicion = p.get("role") or p.get("positionId")
         entrada, salida = minutos_cambio(p)
         filas["jugadores"].append((j_id, extraer_nombre(p.get("name"))))
+        filas["perfiles"].append(perfil_jugador(p))
         filas["alineaciones"].append((
             partido_id,
             t_id,
@@ -395,6 +534,9 @@ def extraer_filas(data: dict[str, Any]) -> dict[str, Any] | None:
             str(posicion) if posicion is not None else None,
             entrada,
             salida,
+            entero(p.get("age")),
+            entero(p.get("marketValue")),
+            bool(p.get("isCaptain")) if t_id in con_capitan else None,
         ))
 
     sinteticos = 0
@@ -482,13 +624,13 @@ def primeras_dos(fila: tuple):
     return fila[:2]
 
 
-def cargar_partidos(conn, payloads: list[dict[str, Any]]) -> dict[str, list[int]]:
+def cargar_partidos(conn, payloads: list[dict[str, Any]], temporada: str | None = None) -> dict[str, list[int]]:
     """
     Carga varios matchDetails en una sola pasada (dentro de la transacción de
     conn). Devuelve los partido_id cargados y los de filas viejas que se
     reemplazaron; los payloads sin datos de partido se ignoran.
     """
-    todas = [f for f in (extraer_filas(p) for p in payloads) if f]
+    todas = [f for f in (extraer_filas(p, temporada) for p in payloads) if f]
 
     if not todas:
         return {"cargados": [], "reemplazados": []}
@@ -523,6 +665,55 @@ def cargar_partidos(conn, payloads: list[dict[str, Any]]) -> dict[str, list[int]
             nombre_completo = EXCLUDED.nombre_completo
     """, sin_duplicados([j for f in todas for j in f["jugadores"]]))
 
+    # Lo que no viene (None) no pisa lo que ya estaba
+    insertar("""
+        INSERT INTO jugadores (jugador_id, nombre_completo, nombre, apellido, pais, pais_codigo,
+                               posicion_habitual_id, opta_id, seleccion_id) VALUES %s
+        ON CONFLICT (jugador_id) DO UPDATE SET
+            nombre = COALESCE(EXCLUDED.nombre, jugadores.nombre),
+            apellido = COALESCE(EXCLUDED.apellido, jugadores.apellido),
+            pais = COALESCE(EXCLUDED.pais, jugadores.pais),
+            pais_codigo = COALESCE(EXCLUDED.pais_codigo, jugadores.pais_codigo),
+            posicion_habitual_id = COALESCE(EXCLUDED.posicion_habitual_id, jugadores.posicion_habitual_id),
+            opta_id = COALESCE(EXCLUDED.opta_id, jugadores.opta_id),
+            seleccion_id = COALESCE(EXCLUDED.seleccion_id, jugadores.seleccion_id)
+    """, sin_duplicados([j for f in todas for j in f["perfiles"]]))
+
+    insertar("""
+        INSERT INTO tecnicos (tecnico_id, nombre_completo, nombre, apellido, pais, pais_codigo) VALUES %s
+        ON CONFLICT (tecnico_id) DO UPDATE SET
+            nombre_completo = EXCLUDED.nombre_completo,
+            nombre = COALESCE(EXCLUDED.nombre, tecnicos.nombre),
+            apellido = COALESCE(EXCLUDED.apellido, tecnicos.apellido),
+            pais = COALESCE(EXCLUDED.pais, tecnicos.pais),
+            pais_codigo = COALESCE(EXCLUDED.pais_codigo, tecnicos.pais_codigo)
+    """, sin_duplicados([t for f in todas for t in f["tecnicos"]]))
+
+    # Árbitros y estadios no tienen ID en FotMob: se identifican por nombre (y ciudad)
+    arbitros = insertar("""
+        INSERT INTO arbitros (nombre_completo, pais, pais_codigo) VALUES %s
+        ON CONFLICT (nombre_completo) DO UPDATE SET
+            pais = COALESCE(EXCLUDED.pais, arbitros.pais),
+            pais_codigo = COALESCE(EXCLUDED.pais_codigo, arbitros.pais_codigo)
+        RETURNING nombre_completo, arbitro_id
+    """, sin_duplicados([f["arbitro"] for f in todas if f["arbitro"]]), fetch=True)
+    arbitro_ids = dict(arbitros)
+
+    estadios = insertar("""
+        INSERT INTO estadios (nombre, ciudad, provincia, pais, capacidad, latitud, longitud, superficie) VALUES %s
+        ON CONFLICT (nombre, ciudad) DO UPDATE SET
+            -- La provincia puede venir cortada: se queda la más larga
+            provincia = CASE WHEN length(EXCLUDED.provincia) > coalesce(length(estadios.provincia), 0)
+                             THEN EXCLUDED.provincia ELSE estadios.provincia END,
+            pais = COALESCE(EXCLUDED.pais, estadios.pais),
+            capacidad = COALESCE(EXCLUDED.capacidad, estadios.capacidad),
+            latitud = COALESCE(EXCLUDED.latitud, estadios.latitud),
+            longitud = COALESCE(EXCLUDED.longitud, estadios.longitud),
+            superficie = COALESCE(EXCLUDED.superficie, estadios.superficie)
+        RETURNING nombre, ciudad, estadio_id
+    """, sin_duplicados([f["estadio"] for f in todas if f["estadio"]], clave=primeras_dos), fetch=True)
+    estadio_ids = {(nombre, ciudad): e_id for nombre, ciudad, e_id in estadios}
+
     # En el update la metadata se mergea (||) para no pisar datos de otras
     # fuentes (ej. odds), y se refrescan fecha/ronda por si el partido se
     # cargó antes de jugarse.
@@ -540,6 +731,13 @@ def cargar_partidos(conn, payloads: list[dict[str, Any]]) -> dict[str, list[int]
             f["partido"]["penales_visitante"],
             f["partido"]["estado"],
             f["partido"]["metadata"],
+            arbitro_ids.get(f["arbitro"][0]) if f["arbitro"] else None,
+            estadio_ids.get(f["estadio"][:2]) if f["estadio"] else None,
+            f["partido"]["jugador_del_partido_id"],
+            f["partido"]["llave_numero"],
+            f["partido"]["llave_partido_id"],
+            f["partido"]["asistencia"],
+            f["partido"]["clima"],
         )
         for f in todas
     ]
@@ -567,7 +765,9 @@ def cargar_partidos(conn, payloads: list[dict[str, Any]]) -> dict[str, list[int]
         INSERT INTO partidos (
             partido_id, edicion_id, equipo_local_id, equipo_visitante_id,
             fecha_utc, ronda, goles_local, goles_visitante,
-            penales_local, penales_visitante, estado, metadata
+            penales_local, penales_visitante, estado, metadata,
+            arbitro_id, estadio_id, jugador_del_partido_id,
+            llave_numero, llave_partido_id, asistencia, clima
         ) VALUES %s
         ON CONFLICT (partido_id) DO UPDATE SET
             edicion_id = EXCLUDED.edicion_id,
@@ -582,8 +782,28 @@ def cargar_partidos(conn, payloads: list[dict[str, Any]]) -> dict[str, list[int]
                 WHEN jsonb_typeof(EXCLUDED.metadata) <> 'object' THEN partidos.metadata
                 WHEN jsonb_typeof(partidos.metadata) = 'object' THEN partidos.metadata || EXCLUDED.metadata
                 ELSE EXCLUDED.metadata
-            END
+            END,
+            arbitro_id = COALESCE(EXCLUDED.arbitro_id, partidos.arbitro_id),
+            estadio_id = COALESCE(EXCLUDED.estadio_id, partidos.estadio_id),
+            jugador_del_partido_id = COALESCE(EXCLUDED.jugador_del_partido_id, partidos.jugador_del_partido_id),
+            llave_numero = COALESCE(EXCLUDED.llave_numero, partidos.llave_numero),
+            llave_partido_id = COALESCE(EXCLUDED.llave_partido_id, partidos.llave_partido_id),
+            asistencia = COALESCE(EXCLUDED.asistencia, partidos.asistencia),
+            clima = COALESCE(EXCLUDED.clima, partidos.clima)
     """, partidos)
+
+    insertar("""
+        INSERT INTO partido_equipos (partido_id, equipo_id, es_local, tecnico_id, formacion, rating,
+                                     edad_promedio_titulares, valor_mercado_titulares, color) VALUES %s
+        ON CONFLICT (partido_id, equipo_id) DO UPDATE SET
+            es_local = EXCLUDED.es_local,
+            tecnico_id = COALESCE(EXCLUDED.tecnico_id, partido_equipos.tecnico_id),
+            formacion = COALESCE(EXCLUDED.formacion, partido_equipos.formacion),
+            rating = COALESCE(EXCLUDED.rating, partido_equipos.rating),
+            edad_promedio_titulares = COALESCE(EXCLUDED.edad_promedio_titulares, partido_equipos.edad_promedio_titulares),
+            valor_mercado_titulares = COALESCE(EXCLUDED.valor_mercado_titulares, partido_equipos.valor_mercado_titulares),
+            color = COALESCE(EXCLUDED.color, partido_equipos.color)
+    """, sin_duplicados([e for f in todas for e in f["partido_equipos"]], clave=primeras_dos))
 
     # Mismo orden que la tupla de extraer_filas
     columnas_stats = [
@@ -600,16 +820,31 @@ def cargar_partidos(conn, payloads: list[dict[str, Any]]) -> dict[str, list[int]
     # Las tablas que se deduplican con ultimo_gana=False se quedan con la
     # primera aparición, igual que si se insertaran una por una.
     insertar("""
-        INSERT INTO alineaciones (partido_id, equipo_id, jugador_id, es_titular, dorsal, posicion, minuto_entrada, minuto_salida)
+        INSERT INTO alineaciones (partido_id, equipo_id, jugador_id, es_titular, dorsal, posicion,
+                                  minuto_entrada, minuto_salida, edad, valor_mercado, es_capitan)
         VALUES %s
         ON CONFLICT (partido_id, jugador_id) DO UPDATE SET
             minuto_entrada = EXCLUDED.minuto_entrada,
-            minuto_salida = EXCLUDED.minuto_salida
+            minuto_salida = EXCLUDED.minuto_salida,
+            edad = COALESCE(EXCLUDED.edad, alineaciones.edad),
+            valor_mercado = COALESCE(EXCLUDED.valor_mercado, alineaciones.valor_mercado),
+            es_capitan = COALESCE(EXCLUDED.es_capitan, alineaciones.es_capitan)
     """, sin_duplicados(
         [a for f in todas for a in f["alineaciones"]],
         clave=lambda a: (a[0], a[2]),
         ultimo_gana=False,
     ))
+
+    # Las bajas se rehacen en cada carga: la lista de FotMob cambia hasta el partido
+    cur.execute(
+        "DELETE FROM bajas WHERE partido_id = ANY(%s)",
+        ([f["partido"]["partido_id"] for f in todas],),
+    )
+
+    insertar("""
+        INSERT INTO bajas (partido_id, equipo_id, jugador_id, tipo, lesion_id, regreso_estimado) VALUES %s
+        ON CONFLICT (partido_id, jugador_id) DO NOTHING
+    """, sin_duplicados([b for f in todas for b in f["bajas"]], clave=lambda b: (b[0], b[2]), ultimo_gana=False))
 
     # Los eventos con ID sintético (negativo) se rehacen en cada carga: si
     # FotMob agrega o saca un evento, los números cambian y no deben duplicarse
@@ -649,6 +884,17 @@ def cargar_partidos(conn, payloads: list[dict[str, Any]]) -> dict[str, list[int]
 # Nombres de liga que FotMob usa distinto en la tabla y en los partidos
 ALIAS_LIGA = {
     "Primera B Nacional": "Primera Nacional",
+    # Nombres viejos de FotMob: quedan con el prefijo que agrupa a cada competición en la web
+    "Primera Apertura": "Liga Profesional Apertura",
+    "Primera Clausura": "Liga Profesional Clausura",
+    "Primera Torneo Inicial": "Liga Profesional Inicial",
+    "Primera Torneo Final": "Liga Profesional Final",
+    "Torneo De Transicion": "Primera Nacional",
+    "Torneo De Transicion Promotion Group": "Primera Nacional Promotion Group",
+    "Fase Primer Ascenso Zona A": "Primera Nacional Fase Primer Ascenso Zona A",
+    "Fase Primer Ascenso Zona B": "Primera Nacional Fase Primer Ascenso Zona B",
+    "Fase Segundo Ascenso Zona A": "Primera Nacional Fase Segundo Ascenso Zona A",
+    "Fase Segundo Ascenso Zona B": "Primera Nacional Fase Segundo Ascenso Zona B",
 }
 
 
@@ -687,13 +933,13 @@ def edicion_de_tabla(liga: str, tabla: str | None) -> tuple[str, str | None]:
     if re.fullmatch(r"(Zona|Group|Grupo)\s+\S+", tabla):
         return liga, tabla
 
-    return tabla, None
+    return ALIAS_LIGA.get(tabla, tabla), None
 
 
 def filas_posiciones(league: dict[str, Any], incluir=lambda tabla: True) -> list[dict[str, Any]]:
     details = league.get("details") or {}
     liga = details.get("name") or "Desconocido"
-    temporada = details.get("selectedSeason")
+    temporada = temporada_de(details.get("selectedSeason"))
 
     filas = []
 

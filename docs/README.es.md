@@ -50,7 +50,9 @@ Los cinco workflows tienen el mismo flujo. Lo único que cambia es el nodo *Cate
     │   ├── fotmob_sync.py      Scraping: fixtures y detalle de partidos (sin base de datos)
     │   ├── load_matches.py     Carga de partidos (sin navegador)
     │   ├── load_standings.py   Carga de posiciones
-    │   └── fotmob_etl.py       Normalización y escritura agrupada en PostgreSQL
+    │   ├── load_profiles.py    Carga de páginas de jugador y de equipo
+    │   ├── fotmob_etl.py       Normalización y escritura agrupada en PostgreSQL
+    │   └── fotmob_perfiles.py  Lo mismo, para las páginas de jugador y de equipo
     ├── requirements.txt
     └── .env.example
 ```
@@ -86,3 +88,11 @@ powershell -ExecutionPolicy Bypass -File .\start-n8n.ps1     # http://localhost:
 ```
 
 Los workflows comparten el perfil del navegador, así que se corren de a uno. Los *Schedule Trigger* están escalonados cada 30 minutos.
+
+Las páginas de jugador y de equipo (nacimiento, altura, trayectoria, valores de mercado, títulos, técnicos, historial en la liga) no están en los workflows. Cambian poco, así que se bajan a mano cada tanto (por defecto se saltean las que se bajaron hace menos de 30 días):
+
+```powershell
+cd project
+.\.venv\Scripts\python.exe scripts\fotmob_sync.py profiles --kind team --ids 10077,10079
+.\.venv\Scripts\python.exe scripts\load_profiles.py --kind team          # todas las páginas de equipo guardadas
+```

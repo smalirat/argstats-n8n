@@ -50,7 +50,9 @@ All five workflows share the same flow. The only difference is the *Category Con
     │   ├── fotmob_sync.py      Scraping: fixtures and match details (no database)
     │   ├── load_matches.py     Match loading (no browser)
     │   ├── load_standings.py   Standings loading
-    │   └── fotmob_etl.py       Normalization and batched writes to PostgreSQL
+    │   ├── load_profiles.py    Player and team page loading
+    │   ├── fotmob_etl.py       Normalization and batched writes to PostgreSQL
+    │   └── fotmob_perfiles.py  Same, for player and team pages
     ├── requirements.txt
     └── .env.example
 ```
@@ -86,3 +88,11 @@ powershell -ExecutionPolicy Bypass -File .\start-n8n.ps1     # http://localhost:
 ```
 
 The workflows share the browser profile, so run them one at a time. The *Schedule Triggers* are staggered 30 minutes apart.
+
+Player and team pages (birth date, height, career, market values, trophies, coaches, league history) are not part of the workflows. They change little, so they are downloaded by hand from time to time (by default, pages younger than 30 days are skipped):
+
+```powershell
+cd project
+.\.venv\Scripts\python.exe scripts\fotmob_sync.py profiles --kind team --ids 10077,10079
+.\.venv\Scripts\python.exe scripts\load_profiles.py --kind team          # every saved team page
+```

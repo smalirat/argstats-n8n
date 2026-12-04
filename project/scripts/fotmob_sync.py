@@ -3,8 +3,10 @@ import asyncio
 import json
 import random
 import sys
+import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import nodriver as uc
 
@@ -13,16 +15,41 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PROFILE = PROJECT_ROOT / ".runtime" / "chrome_profile"
 DEFAULT_MATCHES_DIR = PROJECT_ROOT / ".runtime" / "matches"
 DEFAULT_LEAGUES_DIR = PROJECT_ROOT / ".runtime" / "leagues"
+DEFAULT_PLAYERS_DIR = PROJECT_ROOT / ".runtime" / "players"
+DEFAULT_TEAMS_DIR = PROJECT_ROOT / ".runtime" / "teams"
 
+# Desde 2026-11-30 la API (/api/data/...) responde 401 a los pedidos directos. Se piden las
+# páginas del sitio, que traen los mismos datos en __NEXT_DATA__ (ver extraer_*).
 FOTMOB_LEAGUE_URL = (
-    "https://www.fotmob.com/api/data/leagues"
-    "?id={league_id}&season={season}"
+    "https://www.fotmob.com/leagues/{league_id}/overview/x"
+    "?season={season}"
 )
 
-FOTMOB_MATCH_URL = (
-    "https://www.fotmob.com/api/data/matchDetails"
-    "?matchId={match_id}"
-)
+FOTMOB_MATCH_URL = "https://www.fotmob.com/match/{match_id}"
+
+# Perfiles: jugador y equipo
+FOTMOB_PROFILE_URLS = {
+    "player": "https://www.fotmob.com/players/{id}/x",
+    "team": "https://www.fotmob.com/teams/{id}/overview/x",
+}
+
+SIN_DATOS = {"error": True, "message": "Data not found"}
+
+
+def extraer_liga(props: dict[str, Any], _id=None) -> dict[str, Any]:
+    return {k: v for k, v in props.items() if k != "appFallback"}
+
+
+def extraer_partido(props: dict[str, Any], _id=None) -> dict[str, Any]:
+    if not props.get("general"):
+        return SIN_DATOS
+    return {k: v for k, v in props.items() if k not in ("ssr", "appFallback")}
+
+
+EXTRAER_PERFIL = {
+    "player": lambda props, _id=None: props.get("data") or SIN_DATOS,
+    "team": lambda props, item_id: (props.get("fallback") or {}).get(f"team-{item_id}") or SIN_DATOS,
+}
 
 
 def log(message: str) -> None:
@@ -30,8 +57,22 @@ def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-async def read_json_page(page) -> dict[str, Any]:
+async def read_json_page(page, extraer=None, item_id=None) -> dict[str, Any]:
     await asyncio.sleep(1)
+
+    if extraer is not None:
+        # Algunas páginas redirigen (agregan idioma y nombre): esperar a que estén los datos
+        next_data = ""
+        for _ in range(20):
+            next_data = await page.evaluate(
+                "(document.getElementById('__NEXT_DATA__') || {}).textContent || ''"
+            )
+            if next_data:
+                break
+            await asyncio.sleep(0.5)
+        if next_data:
+            props = json.loads(next_data).get("props", {}).get("pageProps", {})
+            return extraer(props, item_id)
 
     raw_text = await page.evaluate("document.body.innerText")
 
@@ -179,14 +220,15 @@ async def fetch_fixtures(
                 f"season={season}"
             )
 
+            # Las temporadas viejas llevan barra y etapa ("2013/2014 - Inicial")
             url = FOTMOB_LEAGUE_URL.format(
                 league_id=league_id,
-                season=season,
+                season=quote(season),
             )
 
             page = await browser.get(url)
 
-            data = await read_json_page(page)
+            data = await read_json_page(page, extraer_liga)
 
             matches = (
                 data.get("fixtures", {}).get("allMatches", [])
@@ -202,8 +244,9 @@ async def fetch_fixtures(
             details = data.get("details") or {}
 
             # Se guarda la respuesta para cargar las posiciones sin volver a pedirla
+            # El nombre del archivo no puede llevar "/": "2013/2014 - Inicial" -> "2013-2014_Inicial"
             save_json(
-                leagues_dir / f"league_{league_id}_{season}.json",
+                leagues_dir / f"league_{league_id}_{season.replace(' - ', '_').replace('/', '-')}.json",
                 data,
             )
 
@@ -278,6 +321,14 @@ def save_json(path: Path, data: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+def is_recent_file(path: Path, max_age_days: float) -> bool:
+    # Un perfil cambia poco: si se bajó hace menos de max_age_days no se pide de nuevo
+    try:
+        return (time.time() - path.stat().st_mtime) < max_age_days * 86400
+    except OSError:
+        return False
+
+
 async def download_matches(
     match_ids: list[str],
     matches_dir: Path,
@@ -287,21 +338,69 @@ async def download_matches(
     force: bool,
 ) -> dict[str, Any]:
 
-    matches_dir.mkdir(parents=True, exist_ok=True)
+    return await download_items(
+        ids=match_ids,
+        url_for=lambda match_id: FOTMOB_MATCH_URL.format(match_id=match_id),
+        extraer=extraer_partido,
+        path_for=lambda match_id: matches_dir / f"match_{match_id}.json",
+        is_cached=lambda path: not force and is_finished_file(path),
+        label="match",
+        profile_path=profile_path,
+        headless=headless,
+        delay=delay,
+    )
+
+
+async def download_profiles(
+    kind: str,
+    ids: list[str],
+    out_dir: Path,
+    profile_path: Path,
+    headless: bool,
+    delay: float,
+    max_age_days: float,
+    force: bool,
+) -> dict[str, Any]:
+
+    return await download_items(
+        ids=ids,
+        url_for=lambda item_id: FOTMOB_PROFILE_URLS[kind].format(id=item_id),
+        extraer=EXTRAER_PERFIL[kind],
+        path_for=lambda item_id: out_dir / f"{kind}_{item_id}.json",
+        is_cached=lambda path: not force and is_recent_file(path, max_age_days),
+        label=kind,
+        profile_path=profile_path,
+        headless=headless,
+        delay=delay,
+    )
+
+
+async def download_items(
+    ids: list[str],
+    url_for,
+    path_for,
+    is_cached,
+    label: str,
+    profile_path: Path,
+    headless: bool,
+    delay: float,
+    extraer=None,
+) -> dict[str, Any]:
 
     cached = []
     pending = []
 
-    for match_id in match_ids:
-        path = matches_dir / f"match_{match_id}.json"
+    for item_id in ids:
+        path = path_for(item_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
 
-        if not force and is_finished_file(path):
-            cached.append(match_id)
+        if is_cached(path):
+            cached.append(item_id)
         else:
-            pending.append(match_id)
+            pending.append(item_id)
 
     log(
-        f"{len(cached)} matches already downloaded, "
+        f"{len(cached)} {label}s already downloaded, "
         f"{len(pending)} to fetch."
     )
 
@@ -317,35 +416,29 @@ async def download_matches(
                 headless,
             )
 
-        for index, match_id in enumerate(pending):
+        for index, item_id in enumerate(pending):
             log(
                 f"[{index + 1}/{len(pending)}] "
-                f"Fetching match {match_id}"
+                f"Fetching {label} {item_id}"
             )
 
             try:
-                url = FOTMOB_MATCH_URL.format(
-                    match_id=match_id
-                )
+                page = await browser.get(url_for(item_id))
 
-                page = await browser.get(url)
+                data = await read_json_page(page, extraer, item_id)
 
-                data = await read_json_page(page)
+                save_json(path_for(item_id), data)
 
-                save_json(
-                    matches_dir / f"match_{match_id}.json",
-                    data,
-                )
-
-                downloaded.append(match_id)
+                downloaded.append(item_id)
 
             except Exception as exc:
                 log(
-                    f"Match {match_id} failed: {exc}"
+                    f"{label.capitalize()} {item_id} failed: {exc}"
                 )
 
                 failed.append({
-                    "matchId": match_id,
+                    # Para los partidos la clave sigue siendo matchId (la leen los workflows)
+                    ("matchId" if label == "match" else "id"): item_id,
                     "stage": "download",
                     "error": str(exc),
                 })
@@ -372,7 +465,7 @@ async def download_matches(
 
     return {
         "source": "fotmob",
-        "requested": len(match_ids),
+        "requested": len(ids),
         "downloaded": downloaded,
         "cached": cached,
         "failed": failed,
@@ -469,6 +562,63 @@ def build_parser() -> argparse.ArgumentParser:
         help="Download again even if the finished match is already saved.",
     )
 
+    # -------------------------
+    # profiles
+    # -------------------------
+
+    profiles_parser = subparsers.add_parser(
+        "profiles",
+        help="Download player or team pages as JSON files.",
+    )
+
+    profiles_parser.add_argument(
+        "--kind",
+        choices=sorted(FOTMOB_PROFILE_URLS),
+        required=True,
+    )
+
+    profiles_parser.add_argument(
+        "--ids",
+        default="",
+        help="Comma-separated FotMob player or team IDs (may be empty).",
+    )
+
+    profiles_parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Default: .runtime/players or .runtime/teams.",
+    )
+
+    profiles_parser.add_argument(
+        "--max-age-days",
+        type=float,
+        default=30.0,
+        help="Skip pages downloaded less than this many days ago.",
+    )
+
+    profiles_parser.add_argument(
+        "--profile",
+        default=str(DEFAULT_PROFILE),
+    )
+
+    profiles_parser.add_argument(
+        "--headless",
+        action="store_true",
+    )
+
+    profiles_parser.add_argument(
+        "--delay",
+        type=float,
+        default=2.0,
+        help="Minimum delay between requests (actual: delay to 2x delay).",
+    )
+
+    profiles_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Download again even if the page is recent.",
+    )
+
     return parser
 
 
@@ -499,6 +649,20 @@ async def run(
             profile_path=Path(args.profile),
             headless=args.headless,
             delay=args.delay,
+            force=args.force,
+        )
+
+    if args.command == "profiles":
+        default_dir = DEFAULT_PLAYERS_DIR if args.kind == "player" else DEFAULT_TEAMS_DIR
+
+        return await download_profiles(
+            kind=args.kind,
+            ids=[value.strip() for value in args.ids.split(",") if value.strip()],
+            out_dir=Path(args.out_dir) if args.out_dir else default_dir,
+            profile_path=Path(args.profile),
+            headless=args.headless,
+            delay=args.delay,
+            max_age_days=args.max_age_days,
             force=args.force,
         )
 
