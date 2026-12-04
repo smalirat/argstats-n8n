@@ -289,7 +289,10 @@ def normalizar_torneo(nombre: str, etapa: str | None, es_playoff: bool = False) 
     torneo: va a la misma edición y se distingue por la ronda (1/8, 1/4, 1/2, final).
     En el resto ("Primera Nacional" + playoff) el reducido sigue siendo su propia edición.
     """
-    if etapa and etapa.lower() not in nombre.lower():
+    # La final de la Copa de la Liga (la Diego Maradona 2020/21 la tenía como etapa)
+    # es parte de la copa. En la Liga Profesional, "Final" es un torneo (2013 y 2014).
+    final_de_copa = nombre.startswith("Copa de la Liga Profesional") and (etapa or "").lower() == "final"
+    if etapa and etapa.lower() not in nombre.lower() and not final_de_copa:
         nombre = f"{nombre.removesuffix(' Argentina')} {etapa}"
 
     if es_playoff and "playoff" not in nombre.lower() and not es_primera(nombre):
