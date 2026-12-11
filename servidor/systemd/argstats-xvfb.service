@@ -1,0 +1,10 @@
+[Unit]
+Description=Pantalla virtual para el Chrome del scraping de ArgStats
+
+[Service]
+User=argstats-n8n
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1280x900x24 -nolisten tcp
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

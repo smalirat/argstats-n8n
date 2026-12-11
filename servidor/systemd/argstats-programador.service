@@ -1,0 +1,23 @@
+[Unit]
+Description=Actualización de ArgStats según el calendario de los torneos
+After=postgresql.service argstats-xvfb.service
+Wants=argstats-xvfb.service
+
+[Service]
+Type=oneshot
+User=argstats-n8n
+WorkingDirectory=/opt/argstats-n8n/project
+EnvironmentFile=/opt/argstats-n8n/project/.env
+Environment=N8N_USER_FOLDER=/opt/argstats-n8n/data
+Environment=ARGSTATS_INGEST_DIR=/opt/argstats-n8n/project
+Environment=GENERIC_TIMEZONE=America/Argentina/Buenos_Aires
+Environment=TZ=America/Argentina/Buenos_Aires
+Environment=NODES_EXCLUDE=[]
+Environment=N8N_DIAGNOSTICS_ENABLED=false
+Environment=N8N_RUNNERS_BROKER_PORT=5680
+Environment=DISPLAY=:99
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/argstats-n8n/project/.venv/bin/python scripts/programador.py
+TimeoutStartSec=6h
+Nice=5
+MemoryMax=6G

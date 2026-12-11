@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import os
 import random
 import sys
 import time
@@ -66,17 +67,25 @@ async def read_json_page(page, extraer=None, item_id=None) -> dict[str, Any]:
 
     if extraer is not None:
         # Algunas páginas redirigen (agregan idioma y nombre): esperar a que estén los datos
-        next_data = ""
-        for _ in range(20):
+        # En páginas grandes el script se puede leer mientras todavía llega (JSON
+        # cortado): se vuelve a leer hasta que esté completo
+        next_data, datos, error = "", None, None
+        for _ in range(40):
             next_data = await page.evaluate(
                 "(document.getElementById('__NEXT_DATA__') || {}).textContent || ''"
             )
             if next_data:
-                break
+                try:
+                    datos = json.loads(next_data)
+                    break
+                except json.JSONDecodeError as exc:
+                    error = exc
             await asyncio.sleep(0.5)
-        if next_data:
-            props = json.loads(next_data).get("props", {}).get("pageProps", {})
+        if datos is not None:
+            props = datos.get("props", {}).get("pageProps", {})
             return extraer(props, item_id)
+        if error is not None:
+            raise RuntimeError(f"FotMob devolvió la página incompleta: {error}")
 
     raw_text = await page.evaluate("document.body.innerText")
 
@@ -147,6 +156,8 @@ async def start_browser(
         user_data_dir=str(profile_path),
         headless=headless,
         sandbox=False,
+        # En el servidor (Linux ARM, sin Chrome oficial) se indica el Chromium a usar
+        browser_executable_path=os.getenv("ARGSTATS_CHROME") or None,
         browser_args=[
             "--disable-gpu",
             "--no-first-run",

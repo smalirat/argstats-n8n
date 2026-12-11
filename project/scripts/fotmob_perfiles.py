@@ -17,9 +17,14 @@ from fotmob_etl import ciudad_y_provincia, entero, extraer_nombre, sin_duplicado
 
 
 def fecha(valor) -> str | None:
-    """'2028-12-31T00:00:00.000Z', {'utcTime': ...} o '1975-07-20' -> '2028-12-31'."""
+    """'2028-12-31T00:00:00.000Z', {'utcTime': ...}, '1975-07-20' o un timestamp
+    (FotMob manda algunas fechas de la trayectoria en milisegundos) -> '2028-12-31'."""
     if isinstance(valor, dict):
         valor = valor.get("utcTime")
+
+    if isinstance(valor, (int, float)) or (isinstance(valor, str) and valor.isdigit() and len(valor) >= 9):
+        segundos = float(valor) / (1000 if float(valor) > 1e11 else 1)
+        return datetime.fromtimestamp(segundos, tz=timezone.utc).date().isoformat()
 
     return str(valor)[:10] if valor else None
 

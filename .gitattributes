@@ -1,0 +1,5 @@
+# Lo que corre en la VM (Linux) va siempre con LF
+*.sh text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+servidor/*.py text eol=lf

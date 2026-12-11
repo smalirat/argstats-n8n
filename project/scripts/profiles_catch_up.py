@@ -6,6 +6,7 @@ puede cortar y retomar.
 
     python scripts/profiles_catch_up.py                 # equipos y después jugadores
     python scripts/profiles_catch_up.py player
+    python scripts/profiles_catch_up.py faltantes       # solo los que no tienen perfil
 """
 import json
 import os
@@ -73,10 +74,21 @@ def base_en_condiciones(con):
         time.sleep(ESPERA_BASE_LENTA)
 
 
-def bajar_y_cargar(kind, con):
+# Con "faltantes": solo los que todavía no tienen perfil cargado
+SIN_PERFIL = {
+    "team": "SELECT equipo_id FROM equipos WHERE perfil_actualizado IS NULL",
+    "player": "SELECT jugador_id FROM jugadores WHERE perfil_actualizado IS NULL",
+}
+
+
+def bajar_y_cargar(kind, con, solo_faltantes=False):
     with con.cursor() as cur:
         cur.execute(IDS_SQL[kind])
         ids = [str(r[0]) for r in cur.fetchall()]
+        if solo_faltantes:
+            cur.execute(SIN_PERFIL[kind])
+            faltan = {str(r[0]) for r in cur.fetchall()}
+            ids = [i for i in ids if i in faltan]
     log(f"== {kind}: {len(ids)}")
 
     cargados, fallidos = 0, []
@@ -105,9 +117,11 @@ def bajar_y_cargar(kind, con):
 if __name__ == "__main__":
     con = psycopg2.connect(os.environ["ARGSTATS_DB_URL"])
     con.autocommit = True
-    for kind in sys.argv[1:] or ["team", "player"]:
+    args = sys.argv[1:]
+    faltantes = "faltantes" in args
+    for kind in [a for a in args if a != "faltantes"] or ["team", "player"]:
         try:
-            bajar_y_cargar(kind, con)
+            bajar_y_cargar(kind, con, faltantes)
         except Exception as e:
             log(f"   ERROR en {kind}: {e}")
             break
