@@ -1,14 +1,14 @@
 """
 Actualización automática de ArgStats según el calendario de cada torneo.
 
-Lo corre el Programador de tareas de Windows cada hora (ver programar_tarea.ps1),
-pero casi siempre termina enseguida: solo trabaja cuando llega la hora guardada
+Lo corre cada hora argstats-programador.timer en la VM (servidor/), o en la PC el
+Programador de tareas de Windows (programar_tarea.ps1), pero casi siempre termina enseguida: solo trabaja cuando llega la hora guardada
 en .runtime/programador.json. En ese momento:
 
   1. Baja el fixture de FotMob de las ligas (una página por liga).
   2. Corre el workflow de n8n de cada competición que tenga partidos terminados
      que todavía no están en la base. Las demás no se tocan.
-  3. Si se cargó algo: perfiles de los jugadores nuevos y publicar la base en la VM.
+  3. Si se cargó algo: perfiles de los jugadores nuevos (y en la PC, publicar la base).
   4. Calcula el próximo chequeo con los partidos que faltan jugar:
      - un rato después del último partido de la próxima jornada (los partidos
        separados por menos de 4 horas cuentan como la misma tanda);
@@ -285,24 +285,25 @@ def ciclo(publicar):
             if faltan:
                 a_correr.append((c, faltan))
 
-        hubo_fallas = False
+        problemas = []  # los lee servidor/vigia.py para avisar si se repiten
         for c, _ in a_correr:
-            hubo_fallas |= not correr_workflow(c)
+            if not correr_workflow(c):
+                problemas.append(f"el workflow de {c['nombre']} falló")
 
         # Lo que siguió sin cargar después de correr el workflow
-        if a_correr:
-            for c, _ in a_correr:
-                if pendientes_de_carga(con, c, partidos_por_comp[c["nombre"]]):
-                    # En el ascenso FotMob a veces no publica nada más: se reintenta, no es grave
-                    hubo_fallas = True
+        for c, _ in a_correr:
+            siguen = pendientes_de_carga(con, c, partidos_por_comp[c["nombre"]])
+            if siguen:
+                # En el ascenso FotMob a veces no publica nada más: se reintenta, no es grave
+                problemas.append(f"{c['nombre']}: {len(siguen)} partidos terminados siguen sin cargar")
     finally:
         con.close()
 
     if a_correr:
         cargar_perfiles_nuevos()
-        if publicar:
-            hubo_fallas |= not publicar_base()
-    return partidos_por_comp, hubo_fallas
+        if publicar and not publicar_base():
+            problemas.append("no se pudo publicar la base")
+    return partidos_por_comp, problemas
 
 
 def main():
@@ -323,12 +324,16 @@ def main():
     try:
         log("== Chequeo")
         try:
-            partidos, fallas = ciclo(not args.sin_publicar and not EN_SERVIDOR)
-            cuando, motivo = proximo_chequeo(partidos, fallas)
+            partidos, problemas = ciclo(not args.sin_publicar and not EN_SERVIDOR)
+            cuando, motivo = proximo_chequeo(partidos, bool(problemas))
         except Exception as e:  # noqa: BLE001 - se reintenta en una hora
             log(f"   ERROR: {e}")
+            problemas = [f"error: {str(e)[:300]}"]
             cuando, motivo = ahora() + REINTENTO, "reintento por error"
-        estado = {"ultimo": ahora().isoformat(), "proximo": cuando.isoformat(), "motivo": motivo}
+        seguidas = estado.get("fallas_seguidas", 0) + 1 if problemas else 0
+        estado = {"ultimo": ahora().isoformat(), "proximo": cuando.isoformat(), "motivo": motivo,
+                  "problemas": problemas, "fallas_seguidas": seguidas,
+                  "fallas_desde": (estado.get("fallas_desde") or ahora().isoformat()) if problemas else None}
         guardar_estado(estado)
         log(f"   próximo chequeo: {cuando.astimezone():%d/%m %H:%M} ({motivo})")
     finally:

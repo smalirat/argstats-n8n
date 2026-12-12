@@ -1,0 +1,9 @@
+[Unit]
+Description=Vigía de ArgStats cada 30 minutos
+
+[Timer]
+OnCalendar=*:20,50
+Persistent=true
+
+[Install]
+WantedBy=timers.target

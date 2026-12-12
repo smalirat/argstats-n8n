@@ -9,6 +9,9 @@
 #   /opt/argstats-n8n/project    scripts de Python, .venv, .env y .runtime (Chrome, JSON, logs)
 #   servicios: argstats-xvfb (pantalla virtual para Chrome), argstats-n8n (interfaz en
 #   127.0.0.1:5678, se entra por túnel SSH) y argstats-programador.timer (cada hora).
+#   /usr/local/lib/argstats  respaldo.sh y vigia.py, con sus timers: argstats-respaldo
+#   (diario, a /var/backups/argstats) y argstats-vigia (cada 30 min, avisos en
+#   /etc/argstats/avisos.env).
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "Correr con sudo"; exit 1; }
@@ -97,10 +100,31 @@ $COMO env N8N_USER_FOLDER="$DESTINO/data" n8n import:credentials --input="$tmp/c
 $COMO env N8N_USER_FOLDER="$DESTINO/data" n8n import:workflow --separate --input="$tmp/workflows" >/dev/null
 rm -rf "$tmp"
 
+echo "== Respaldo y vigía"
+install -d -o root -g root -m 755 /usr/local/lib/argstats
+install -d -o postgres -g postgres -m 755 /var/backups/argstats
+install -m 755 "$ORIGEN/servidor/respaldo.sh" "$ORIGEN/servidor/vigia.py" /usr/local/lib/argstats/
+AVISOS=/etc/argstats/avisos.env
+if [ ! -f "$AVISOS" ]; then
+    install -d -m 755 /etc/argstats
+    umask 077
+    # El tema de ntfy hace de contraseña: quien lo sepa puede leer los avisos
+    cat > "$AVISOS" <<EOF
+# Canales de los avisos de servidor/vigia.py (se usan los que estén completos)
+NTFY_TEMA=argstats-$(openssl rand -hex 12)
+NTFY_SERVIDOR=https://ntfy.sh
+# TELEGRAM_TOKEN=
+# TELEGRAM_CHAT=
+EOF
+    umask 022
+fi
+
 echo "== Servicios"
 install -m 644 "$ORIGEN"/servidor/systemd/* /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now argstats-xvfb argstats-n8n >/dev/null 2>&1
 systemctl enable argstats-programador.timer >/dev/null 2>&1
-echo "   El timer queda habilitado pero sin arrancar: systemctl start argstats-programador.timer"
-systemctl --no-pager --plain list-units 'argstats-*' | head -6
+systemctl enable --now argstats-respaldo.timer argstats-vigia.timer >/dev/null 2>&1
+# El primer respaldo enseguida, sin esperar a las 6
+[ -f /var/backups/argstats/estado.json ] || systemctl start argstats-respaldo
+systemctl --no-pager --plain list-units 'argstats-*' | head -10

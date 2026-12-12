@@ -1,0 +1,10 @@
+[Unit]
+Description=Respaldo diario de la base de ArgStats (06:00 de Argentina, lejos de los partidos)
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 UTC
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

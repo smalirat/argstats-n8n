@@ -1,0 +1,13 @@
+[Unit]
+Description=Vigía de ArgStats: revisa servicios, respaldo y cargas, y avisa al celular
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=argstats-n8n
+EnvironmentFile=/opt/argstats-n8n/project/.env
+EnvironmentFile=-/etc/argstats/avisos.env
+StateDirectory=argstats-vigia
+ExecStart=/usr/bin/python3 /usr/local/lib/argstats/vigia.py
+TimeoutStartSec=5min
